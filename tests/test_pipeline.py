@@ -1,0 +1,75 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+
+from common import create_diffusion, load_config
+from dataset import VolumeDataset
+from model.unet import UNetModel
+from model.dpmsolver import DPM_Solver, NoiseScheduleVP, model_wrapper
+from render import decode_volume, export_ply, orbit_camera
+
+
+class PipelineTests(unittest.TestCase):
+    def test_dataset_normalization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'volume_act' / 'chair').mkdir(parents=True)
+            (root / 'train.txt').write_text('chair/a\n')
+            mean = torch.ones(4, 4, 4, 14, dtype=torch.float64)
+            std = torch.full_like(mean, 2)
+            std[..., 0] = 0
+            volume = mean + 2
+            torch.save(mean, root / 'mean_volume_act.pt')
+            torch.save(std, root / 'std_volume_act.pt')
+            torch.save(volume, root / 'volume_act/chair/a.pt')
+            dataset = VolumeDataset(root, 4, clip_input=False)
+            x = dataset[0]
+            self.assertEqual(x.shape, (14, 4, 4, 4))
+            self.assertEqual(x.dtype, torch.float32)
+            torch.testing.assert_close(x[0], torch.full_like(x[0], 2))
+            torch.testing.assert_close(x[1:], torch.ones_like(x[1:]))
+
+    def test_model_loss_and_solver(self):
+        config = load_config('configs/shapenet_uncond.yaml')
+        config['model'].update(image_size=4, model_channels=32, num_res_blocks=1,
+                               channel_mult='1,2', attention_resolutions='2', num_head_channels=32)
+        model = UNetModel(**config['model'])
+        diffusion = create_diffusion(config['diffusion'])
+        x = torch.randn(1, 14, 4, 4, 4)
+        t = torch.tensor([500])
+        self.assertEqual(model(x, t).shape, (1, 28, 4, 4, 4))
+        losses, _ = diffusion.training_losses(model, x, t)
+        losses['loss'].mean().backward()
+        self.assertTrue(all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None))
+        self.assertTrue(torch.isfinite(losses['vb']).all())
+        schedule = NoiseScheduleVP(betas=torch.from_numpy(diffusion.betas))
+        solver = DPM_Solver(model_wrapper(model.eval(), schedule, model_type='x_start'), schedule, algorithm_type='dpmsolver++')
+        sample = solver.sample(x, steps=4, t_start=1.0, t_end=0.001, order=3)
+        self.assertEqual(sample.shape, x.shape)
+        self.assertTrue(torch.isfinite(sample).all())
+
+    def test_decode_and_export(self):
+        for k in (16, 32):
+            volume = torch.zeros(k, k, k, 14)
+            volume[..., 6] = 0.5
+            volume[..., 7:10] = 0.01
+            xyz, quat, scales, opacity, sh = decode_volume(volume, 0.5)
+            self.assertEqual(xyz.shape, (k ** 3, 3))
+            torch.testing.assert_close(xyz[0], torch.full((3,), -0.5))
+            torch.testing.assert_close(xyz[-1], torch.full((3,), 0.5))
+            torch.testing.assert_close(quat[:, 0], torch.ones(k ** 3))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'sample.ply'
+            export_ply(volume, 0.5, path)
+            header, data = path.read_bytes().split(b'end_header\n', 1)
+            self.assertIn(b'element vertex 32768', header)
+            self.assertEqual(len(data), 32768 * 17 * 4)
+        view, K = orbit_camera(0, 30, 1.8, 49, 512, torch.device('cpu'))
+        torch.testing.assert_close(view[0, :3, 3], torch.tensor([0., 0., 1.8]), atol=1e-6, rtol=1e-6)
+        self.assertEqual(K[0, 0, 2], 256)
+
+
+if __name__ == '__main__':
+    unittest.main()

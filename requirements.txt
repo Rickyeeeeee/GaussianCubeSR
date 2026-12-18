@@ -1,0 +1,6 @@
+# Install PyTorch with CUDA support before installing dependencies.
+numpy
+PyYAML
+tensorboard
+tqdm
+# For optional inference rendering and video export, install gsplat, imageio, and imageio-ffmpeg.
