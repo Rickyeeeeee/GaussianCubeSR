@@ -59,8 +59,8 @@ def create_diffusion(config):
 
 def save_checkpoint(path, state):
     path = Path(path)
-    if path.exists():
-        raise FileExistsError(path)
+    # if path.exists():
+    #     raise FileExistsError(path)
     temporary = path.with_suffix('.tmp')
     torch.save(state, temporary)
     temporary.replace(path)

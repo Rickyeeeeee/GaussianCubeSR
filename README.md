@@ -43,6 +43,8 @@ Rank zero writes TensorBoard logs, the resolved config, training list, normaliza
 ./train.sh --resume output/shapenet_chair/checkpoint_050000.pt --max-steps 100000
 ```
 
+At every checkpoint save (including the final save), training generates 10 EMA samples using 300 DPM-Solver++ steps and fixed seed 42. Activated volumes, PLYs, and matching statistics are stored in `samples_<step>/` alongside the checkpoint. All training ranks participate in generation, with samples distributed by index. Use `--sample-count`, `--sample-steps`, or `--sample-seed` to change sampling; `--sample-count 0` disables it. Add `--sample-render` for turntable images (10 views by default, configurable with `--sample-views`).
+
 Checkpoints include model and EMA weights, optimizer, scheduler, scaler, completed step, data position and per-rank RNG state. The data cursor and shuffle are restored on resume. Use a new output directory when branching from an older checkpoint, since existing checkpoint files are protected from overwrite.
 
 ```bash

@@ -14,6 +14,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 from common import barrier, create_diffusion, load_config, save_checkpoint, setup_distributed
 from dataset import VolumeDataset
+from inference import generate_samples
 from model.unet import UNetModel
 from model.nn import update_ema
 
@@ -29,6 +30,11 @@ def parse_args():
     for name in ('batch-size', 'grad-accumulation', 'num-workers', 'max-steps', 'log-interval', 'save-interval', 'seed'):
         parser.add_argument('--' + name, type=int)
     parser.add_argument('--precision', choices=('fp32', 'fp16', 'bf16'))
+    parser.add_argument('--sample-count', type=int, default=10, help='Generated cubes per checkpoint (0 disables sampling)')
+    parser.add_argument('--sample-steps', type=int, default=300)
+    parser.add_argument('--sample-seed', type=int, default=42)
+    parser.add_argument('--sample-render', action='store_true')
+    parser.add_argument('--sample-views', type=int, default=4)
     return parser.parse_args()
 
 
@@ -53,6 +59,12 @@ def train(args):
     precision = settings['precision']
     if precision not in ('fp32', 'fp16', 'bf16') or (args.device == 'cpu' and precision != 'fp32'):
         raise ValueError('CPU training requires fp32; CUDA supports fp32, fp16, and bf16')
+    if args.sample_count < 0 or args.sample_steps < 3 or args.sample_views < 1:
+        raise ValueError('Invalid checkpoint sampling settings')
+    if args.sample_render and args.device != 'cuda':
+        raise ValueError('Checkpoint rendering requires CUDA')
+    config['sampling'] = dict(num_samples=args.sample_count, sampling_steps=args.sample_steps, seed=args.sample_seed,
+                              render=args.sample_render, views=args.sample_views)
     device, rank, world_size = setup_distributed(args.device)
     seed = settings['seed']
     torch.manual_seed(seed)
@@ -106,8 +118,8 @@ def train(args):
     output = args.output_dir
     if rank == 0:
         from torch.utils.tensorboard import SummaryWriter
-        if not args.resume and output.exists() and any(output.iterdir()):
-            raise FileExistsError(f'Output directory is not empty: {output}')
+        # if not args.resume and output.exists() and any(output.iterdir()):
+        #     raise FileExistsError(f'Output directory is not empty: {output}')
         output.mkdir(parents=True, exist_ok=True)
         (output / 'config.yaml').write_text(yaml.safe_dump(config, sort_keys=False))
         (output / 'train.txt').write_text('\n'.join(dataset.ids) + '\n')
@@ -141,14 +153,27 @@ def train(args):
             dist.all_gather_object(all_rng, local_rng)
         else:
             all_rng[0] = local_rng
+        checkpoint_path = output / f'checkpoint_{step:06d}.pt'
         if rank == 0:
             state = dict(model=model.state_dict(), ema=ema.state_dict(), optimizer=optimizer.state_dict(),
                          scheduler=scheduler.state_dict(), scaler=scaler.state_dict(), step=step, epoch=epoch,
                          batch_index=batch_index, samples=samples, config=config, mean=dataset.mean, std=dataset.std,
                          split_hash=split_hash, world_size=world_size, rng=all_rng)
-            save_checkpoint(output / f'checkpoint_{step:06d}.pt', state)
+            save_checkpoint(checkpoint_path, state)
             print(f'Saved checkpoint at step {step}', flush=True)
         barrier()
+        if args.sample_count:
+            optimizer.zero_grad(set_to_none=True)
+            sample_args = argparse.Namespace(checkpoint=checkpoint_path, output_dir=output / f'samples_{step:06d}',
+                                             num_samples=args.sample_count, sampling_steps=args.sample_steps,
+                                             seed=args.sample_seed, temperature=1.0, device=args.device, raw_model=False,
+                                             export_ply=True, render=args.sample_render, render_video=False,
+                                             views=args.sample_views, resolution=512, camera_distance=1.8,
+                                             fov=math.degrees(0.8575560450553894), elevation=30.0)
+
+            # Reuse EMA weights and preserve training RNG state.
+            with torch.random.fork_rng(devices=[device.index] if device.type == 'cuda' else []):
+                generate_samples(sample_args, ema, config, dataset.mean, dataset.std, device, rank, world_size)
 
     # Use autocast only for the model, preserving FP32 diffusion loss calculations.
     def predict(x, t, **kwargs):

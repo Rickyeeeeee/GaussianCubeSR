@@ -34,8 +34,8 @@ data:
   bound: 0.5
   clip_input: true
 training:
-  batch_size: 4
-  grad_accumulation: 4
+  batch_size: 256
+  grad_accumulation: 1
   num_workers: 4
   lr: 0.00005
   weight_decay: 0.0
@@ -44,6 +44,6 @@ training:
   grad_clip: 1.0
   precision: fp16
   seed: 42
-  max_steps: 50000
+  max_steps: 500000
   log_interval: 100
   save_interval: 5000

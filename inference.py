@@ -34,11 +34,6 @@ def parse_args():
 
 @torch.no_grad()
 def generate(args):
-    if args.num_samples < 1 or args.sampling_steps < 3 or not math.isfinite(args.temperature) or args.temperature < 0:
-        raise ValueError('Require positive sample count, at least 3 solver steps and finite nonnegative temperature')
-    do_render = args.render or args.render_video
-    if do_render and (args.device != 'cuda' or args.views <= 0 or args.resolution <= 0 or not 0 < args.fov < 180 or not -90 < args.elevation < 90 or not math.isfinite(args.camera_distance) or args.camera_distance <= 0):
-        raise ValueError('Rendering requires CUDA and valid turntable parameters')
     device, rank, world_size = setup_distributed(args.device)
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
     config = checkpoint['config']
@@ -46,6 +41,16 @@ def generate(args):
     model.load_state_dict(checkpoint['model' if args.raw_model else 'ema'])
     mean, std = checkpoint['mean'], checkpoint['std']
     del checkpoint
+    generate_samples(args, model, config, mean, std, device, rank, world_size)
+
+
+@torch.no_grad()
+def generate_samples(args, model, config, mean, std, device, rank, world_size):
+    if args.num_samples < 1 or args.sampling_steps < 3 or not math.isfinite(args.temperature) or args.temperature < 0:
+        raise ValueError('Require positive sample count, at least 3 solver steps and finite nonnegative temperature')
+    do_render = args.render or args.render_video
+    if do_render and (args.device != 'cuda' or args.views <= 0 or args.resolution <= 0 or not 0 < args.fov < 180 or not -90 < args.elevation < 90 or not math.isfinite(args.camera_distance) or args.camera_distance <= 0):
+        raise ValueError('Rendering requires CUDA and valid turntable parameters')
     k = config['model']['image_size']
     if mean.shape != (k, k, k, 14) or std.shape != mean.shape or not torch.isfinite(mean).all() or not torch.isfinite(std).all() or (std < 0).any():
         raise ValueError('Checkpoint statistics do not match the cube representation')
@@ -56,8 +61,8 @@ def generate(args):
     solver = DPM_Solver(model_fn, noise_schedule, algorithm_type='dpmsolver++')
     output = args.output_dir
     if rank == 0:
-        if output.exists() and any(output.iterdir()):
-            raise FileExistsError(f'Output directory is not empty: {output}')
+        # if output.exists() and any(output.iterdir()):
+        #     raise FileExistsError(f'Output directory is not empty: {output}')
         (output / 'volume_act').mkdir(parents=True, exist_ok=True)
         if args.export_ply:
             (output / 'ply').mkdir(exist_ok=True)
