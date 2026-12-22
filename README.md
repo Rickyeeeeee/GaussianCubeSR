@@ -37,6 +37,10 @@ CUDA_VISIBLE_DEVICES=0 NPROC_PER_NODE=1 ./train.sh \
 
 Training uses torchrun, DDP, `DistributedSampler`, AdamW, FP16 autocast with FP32 parameters, gradient clipping, linear warmup, and EMA. `--precision fp32` and `--precision bf16` are available. The training step counts successful optimizer updates. Each rank receives equal complete batches; incomplete global batches are dropped per epoch. The training config exposes the learning rate, warmup, clipping, EMA and other settings.
 
+### Volume caching
+
+`training.cache_mode: vram` caches the complete normalized FP32 training set on each GPU at startup (about 1.29 GiB per GPU for 6,035 16³ cubes). The training loop gathers batches directly from the cache while retaining the distributed sampler and epoch shuffle. Use `--cache-mode ram` to keep the cache in CPU memory per rank, or `--cache-mode none` to load volumes on demand with persistent DataLoader workers. The configured number of workers is used for the initial cache load in either caching mode. CPU training uses RAM if VRAM caching is selected. The cache is rebuilt on resume and its mode can be changed without changing the checkpoint's training data order. Image-loss cameras and RGB images continue to be loaded on demand.
+
 ### Image loss
 
 Training runs for 50,000 optimizer updates by default. Updates 1–25,000 use diffusion loss, and updates 25,001–50,000 add image supervision. Each microbatch randomly selects up to eight scenes and one COLMAP camera per scene from `/project/ricky/shapenet-sr-data/shapenet/128/colmap`. The predicted clean cubes are denormalized, decoded and rendered using gsplat in FP32. Ground-truth images are composited onto a white background. The objective is diffusion loss + 10 × RGB L1 + 10 × VGG LPIPS (RGB clipped to [0, 1] for LPIPS). TensorBoard logs these losses separately; image metrics are unweighted.

@@ -1,7 +1,7 @@
 from pathlib import Path
 
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader, Dataset
 
 
 def load_stats(root, grid_size):
@@ -55,3 +55,16 @@ class VolumeDataset(Dataset):
         if not torch.isfinite(volume).all():
             raise ValueError(f'Nonfinite normalized volume: {path}')
         return (volume, index) if self.return_index else volume
+
+
+def cache_volumes(dataset, device, batch_size, num_workers):
+    # Use the existing CPU normalization and clipping once, in dataset order.
+    loader = DataLoader(dataset, batch_size=batch_size, num_workers=num_workers, pin_memory=device.type == 'cuda',
+                        generator=torch.Generator().manual_seed(0))
+    cache = torch.empty((len(dataset), 14, *dataset.shape[:3]), dtype=torch.float32, device=device)
+    offset = 0
+    for batch in loader:
+        volumes = batch[0] if dataset.return_index else batch
+        cache[offset:offset + len(volumes)].copy_(volumes, non_blocking=device.type == 'cuda')
+        offset += len(volumes)
+    return cache

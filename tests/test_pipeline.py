@@ -6,7 +6,7 @@ import torch
 from PIL import Image
 
 from common import create_diffusion, load_config
-from dataset import VolumeDataset
+from dataset import VolumeDataset, cache_volumes
 from image_loss import load_image, read_colmap_views
 from model.unet import UNetModel
 from model.dpmsolver import DPM_Solver, NoiseScheduleVP, model_wrapper
@@ -35,6 +35,28 @@ class PipelineTests(unittest.TestCase):
             indexed = VolumeDataset(root, 4, clip_input=False, return_index=True)
             torch.testing.assert_close(indexed[0][0], x)
             self.assertEqual(indexed[0][1], 0)
+
+    def test_cached_volumes_and_distributed_order(self):
+        from torch.utils.data import BatchSampler, DataLoader, DistributedSampler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'volume_act').mkdir()
+            (root / 'train.txt').write_text('a\nb\nc\nd\ne\n')
+            torch.save(torch.zeros(4, 4, 4, 14), root / 'mean_volume_act.pt')
+            torch.save(torch.ones(4, 4, 4, 14), root / 'std_volume_act.pt')
+            for scene in 'abcde':
+                torch.save(torch.randn(4, 4, 4, 14), root / 'volume_act' / f'{scene}.pt')
+            dataset = VolumeDataset(root, 4, return_index=True)
+            cache = cache_volumes(dataset, torch.device('cpu'), batch_size=2, num_workers=0)
+            for rank in range(2):
+                sampler = DistributedSampler(dataset, num_replicas=2, rank=rank, seed=42, drop_last=True)
+                for epoch in range(2):
+                    sampler.set_epoch(epoch)
+                    loader = DataLoader(dataset, batch_size=2, sampler=sampler, drop_last=True)
+                    for (volume, indices), cached_indices in zip(loader, BatchSampler(sampler, 2, drop_last=True)):
+                        torch.testing.assert_close(indices, torch.tensor(cached_indices))
+                        torch.testing.assert_close(volume, cache[indices], rtol=0, atol=0)
 
     def test_image_camera_and_alpha(self):
         with tempfile.TemporaryDirectory() as tmp:

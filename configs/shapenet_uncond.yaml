@@ -37,6 +37,7 @@ training:
   batch_size: 256
   grad_accumulation: 1
   num_workers: 4
+  cache_mode: vram
   lr: 0.00005
   weight_decay: 0.0
   warmup_steps: 1000

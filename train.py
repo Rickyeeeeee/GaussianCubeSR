@@ -10,10 +10,10 @@ import torch
 import torch.distributed as dist
 import yaml
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader, DistributedSampler
+from torch.utils.data import BatchSampler, DataLoader, DistributedSampler
 
 from common import barrier, create_diffusion, load_config, save_checkpoint, setup_distributed
-from dataset import VolumeDataset
+from dataset import VolumeDataset, cache_volumes
 from inference import generate_samples
 from model.unet import UNetModel
 from model.nn import update_ema
@@ -30,6 +30,7 @@ def parse_args():
     for name in ('batch-size', 'grad-accumulation', 'num-workers', 'max-steps', 'log-interval', 'save-interval', 'seed'):
         parser.add_argument('--' + name, type=int)
     parser.add_argument('--precision', choices=('fp32', 'fp16', 'bf16'))
+    parser.add_argument('--cache-mode', choices=('vram', 'ram', 'none'), help='Cache normalized training volumes (default: vram)')
     image_loss = parser.add_mutually_exclusive_group()
     image_loss.add_argument('--image-loss', dest='image_loss', action='store_true', default=None)
     image_loss.add_argument('--no-image-loss', dest='image_loss', action='store_false')
@@ -47,6 +48,7 @@ def parse_args():
 def train(args):
     config = load_config(args.config)
     settings = config['training']
+    settings.setdefault('cache_mode', 'vram')
     for key in settings:
         if getattr(args, key, None) is not None:
             settings[key] = getattr(args, key)
@@ -80,6 +82,10 @@ def train(args):
             raise ValueError(f'{key} must be positive')
     if settings['num_workers'] < 0 or settings['warmup_steps'] < 0:
         raise ValueError('num_workers and warmup_steps must be nonnegative')
+    if settings['cache_mode'] not in ('vram', 'ram', 'none'):
+        raise ValueError('cache_mode must be vram, ram, or none')
+    if args.device == 'cpu' and settings['cache_mode'] == 'vram':
+        settings['cache_mode'] = 'ram'
     precision = settings['precision']
     if precision not in ('fp32', 'fp16', 'bf16') or (args.device == 'cpu' and precision != 'fp32'):
         raise ValueError('CPU training requires fp32; CUDA supports fp32, fp16, and bf16')
@@ -96,9 +102,12 @@ def train(args):
                             return_index=image_settings['enabled'])
     split_hash = hashlib.sha256('\n'.join(dataset.ids).encode()).hexdigest()
     sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True, seed=seed, drop_last=True)
-    loader = DataLoader(dataset, batch_size=settings['batch_size'], sampler=sampler, num_workers=settings['num_workers'],
-                        pin_memory=device.type == 'cuda', drop_last=True, persistent_workers=settings['num_workers'] > 0,
-                        generator=torch.Generator().manual_seed(seed + rank))
+    if settings['cache_mode'] == 'none':
+        loader = DataLoader(dataset, batch_size=settings['batch_size'], sampler=sampler, num_workers=settings['num_workers'],
+                            pin_memory=device.type == 'cuda', drop_last=True, persistent_workers=settings['num_workers'] > 0,
+                            generator=torch.Generator().manual_seed(seed + rank))
+    else:
+        loader = BatchSampler(sampler, settings['batch_size'], drop_last=True)
     if len(loader) == 0:
         raise ValueError('Dataset is too small for the per-GPU batch size and world size')
 
@@ -117,7 +126,7 @@ def train(args):
             if previous[key] != config[key]:
                 raise ValueError(f'Resume {key} configuration does not match')
         for key in settings:
-            if key not in ('max_steps', 'log_interval', 'save_interval', 'num_workers') and settings[key] != previous['training'][key]:
+            if key not in ('max_steps', 'log_interval', 'save_interval', 'num_workers', 'cache_mode') and settings[key] != previous['training'][key]:
                 raise ValueError(f'Resume training setting differs: {key}')
         if checkpoint['world_size'] != world_size or checkpoint['split_hash'] != split_hash:
             raise ValueError('Resume requires the same world size and training split')
@@ -131,6 +140,15 @@ def train(args):
         step, epoch, batch_index, samples = (checkpoint[key] for key in ('step', 'epoch', 'batch_index', 'samples'))
         rng = checkpoint['rng'][rank]
         del checkpoint
+
+    cache = None
+    if settings['cache_mode'] != 'none':
+        cache_device = device if settings['cache_mode'] == 'vram' else torch.device('cpu')
+        if rank == 0:
+            print(f'Caching {len(dataset)} normalized volumes in {settings["cache_mode"].upper()} per rank...', flush=True)
+        cache = cache_volumes(dataset, cache_device, settings['batch_size'], settings['num_workers'])
+        if rank == 0:
+            print(f'Volume cache ready: {cache.numel() * cache.element_size() / 1024**3:.2f} GiB per rank', flush=True)
     if world_size > 1:
         ddp_model = DDP(model, device_ids=[device.index] if device.type == 'cuda' else None, broadcast_buffers=False)
     else:
@@ -177,7 +195,10 @@ def train(args):
             iterator = iter(loader)
         batch = next(iterator)
         batch_index += 1
-        if image_settings['enabled']:
+        if cache is not None:
+            indices = torch.tensor(batch, dtype=torch.long)
+            batch = cache.index_select(0, indices.to(cache.device))
+        elif image_settings['enabled']:
             batch, indices = batch
         else:
             indices = None
