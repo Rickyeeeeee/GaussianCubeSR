@@ -30,6 +30,12 @@ def parse_args():
     for name in ('batch-size', 'grad-accumulation', 'num-workers', 'max-steps', 'log-interval', 'save-interval', 'seed'):
         parser.add_argument('--' + name, type=int)
     parser.add_argument('--precision', choices=('fp32', 'fp16', 'bf16'))
+    image_loss = parser.add_mutually_exclusive_group()
+    image_loss.add_argument('--image-loss', dest='image_loss', action='store_true', default=None)
+    image_loss.add_argument('--no-image-loss', dest='image_loss', action='store_false')
+    parser.add_argument('--image-loss-start', type=int)
+    parser.add_argument('--image-loss-scenes', type=int)
+    parser.add_argument('--image-root', type=Path)
     parser.add_argument('--sample-count', type=int, default=10, help='Generated cubes per checkpoint (0 disables sampling)')
     parser.add_argument('--sample-steps', type=int, default=300)
     parser.add_argument('--sample-seed', type=int, default=42)
@@ -48,6 +54,24 @@ def train(args):
         config['data']['root'] = str(args.data_root.resolve())
     if args.bound is not None:
         config['data']['bound'] = args.bound
+    image_settings = dict(enabled=False, start_step=25000, scenes_per_microbatch=8, l1_weight=10.0,
+                          lpips_weight=10.0, image_root='/project/ricky/shapenet-sr-data/shapenet/128/colmap')
+    image_settings.update(config.get('image_loss', {}))
+    for key, arg in (('enabled', args.image_loss), ('start_step', args.image_loss_start),
+                     ('scenes_per_microbatch', args.image_loss_scenes), ('image_root', args.image_root)):
+        if arg is not None:
+            image_settings[key] = str(arg.resolve()) if key == 'image_root' else arg
+    config['image_loss'] = image_settings
+    if image_settings['start_step'] < 0 or image_settings['scenes_per_microbatch'] < 1:
+        raise ValueError('Invalid image loss start step or scene count')
+    if any(not math.isfinite(image_settings[key]) or image_settings[key] < 0 for key in ('l1_weight', 'lpips_weight')):
+        raise ValueError('Image loss weights must be finite and nonnegative')
+    if image_settings['enabled'] and settings['max_steps'] > image_settings['start_step']:
+        if args.device != 'cuda':
+            raise ValueError('Image loss requires CUDA')
+        if not Path(image_settings['image_root']).is_dir():
+            raise FileNotFoundError(image_settings['image_root'])
+        from image_loss import create_lpips, image_losses
     bound = config['data']['bound']
     if not math.isfinite(bound) or bound <= 0:
         raise ValueError('bound must be positive and finite')
@@ -68,11 +92,13 @@ def train(args):
     device, rank, world_size = setup_distributed(args.device)
     seed = settings['seed']
     torch.manual_seed(seed)
-    dataset = VolumeDataset(config['data']['root'], config['model']['image_size'], config['data']['clip_input'])
+    dataset = VolumeDataset(config['data']['root'], config['model']['image_size'], config['data']['clip_input'],
+                            return_index=image_settings['enabled'])
     split_hash = hashlib.sha256('\n'.join(dataset.ids).encode()).hexdigest()
     sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True, seed=seed, drop_last=True)
     loader = DataLoader(dataset, batch_size=settings['batch_size'], sampler=sampler, num_workers=settings['num_workers'],
-                        pin_memory=device.type == 'cuda', drop_last=True, generator=torch.Generator().manual_seed(seed + rank))
+                        pin_memory=device.type == 'cuda', drop_last=True, persistent_workers=settings['num_workers'] > 0,
+                        generator=torch.Generator().manual_seed(seed + rank))
     if len(loader) == 0:
         raise ValueError('Dataset is too small for the per-GPU batch size and world size')
 
@@ -115,6 +141,13 @@ def train(args):
         if device.type == 'cuda':
             torch.cuda.set_rng_state(rng['cuda'], device)
 
+    lpips = None
+    if image_settings['enabled'] and step < settings['max_steps'] and settings['max_steps'] > image_settings['start_step']:
+        # Initialize frozen VGG before training without changing the checkpointed RNG sequence.
+        with torch.random.fork_rng(devices=[device.index]):
+            lpips = create_lpips(device)
+        image_mean, image_std = dataset.mean.float().to(device), dataset.std.float().to(device)
+
     output = args.output_dir
     if rank == 0:
         from torch.utils.tensorboard import SummaryWriter
@@ -144,7 +177,11 @@ def train(args):
             iterator = iter(loader)
         batch = next(iterator)
         batch_index += 1
-        return batch.to(device, non_blocking=True)
+        if image_settings['enabled']:
+            batch, indices = batch
+        else:
+            indices = None
+        return batch.to(device, non_blocking=True), indices
 
     def save():
         local_rng = {'cpu': torch.get_rng_state(), 'cuda': torch.cuda.get_rng_state(device) if device.type == 'cuda' else None}
@@ -182,24 +219,31 @@ def train(args):
 
     start_step = step
     last_save = step
-    log_totals = torch.zeros(5, device=device)
+    log_totals = torch.zeros(8, device=device)
     log_steps = 0
     log_time = time.monotonic()
     log_samples = samples
     model.train()
     while step < settings['max_steps']:
         optimizer.zero_grad(set_to_none=True)
-        totals = torch.zeros(3, device=device)
+        totals = torch.zeros(6, device=device)
         accumulation = settings['grad_accumulation']
+        render_loss_active = lpips is not None and step >= image_settings['start_step']
         for micro in range(accumulation):
-            batch = next_batch()
+            batch, indices = next_batch()
             t = torch.randint(diffusion.num_timesteps, (batch.shape[0],), device=device)
             sync = ddp_model.no_sync() if world_size > 1 and micro < accumulation - 1 else nullcontext()
             with sync:
-                losses, _ = diffusion.training_losses(predict, batch, t)
-                loss = losses['loss'].mean() / accumulation
-                scaler.scale(loss).backward()
-            totals += torch.stack([losses[key].detach().mean() for key in ('loss', 'mse', 'vb')]) / accumulation
+                losses, prediction = diffusion.training_losses(predict, batch, t)
+                diffusion_loss = losses['loss'].mean()
+                l1, perceptual = diffusion_loss.new_zeros(()), diffusion_loss.new_zeros(())
+                if render_loss_active:
+                    l1, perceptual = image_losses(prediction['model_output'], indices, dataset.ids, image_settings,
+                                                   image_mean, image_std, bound, lpips)
+                loss = diffusion_loss + image_settings['l1_weight'] * l1 + image_settings['lpips_weight'] * perceptual
+                scaler.scale(loss / accumulation).backward()
+            totals += torch.stack((loss.detach(), diffusion_loss.detach(), losses['mse'].detach().mean(),
+                                   losses['vb'].detach().mean(), l1.detach(), perceptual.detach())) / accumulation
             samples += batch.shape[0] * world_size
         scaler.unscale_(optimizer)
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), settings['grad_clip'])
@@ -225,7 +269,7 @@ def train(args):
             values = (log_totals / (log_steps * world_size)).tolist()
             if rank == 0:
                 speed = (samples - log_samples) / max(time.monotonic() - log_time, 1e-9)
-                metrics = dict(zip(('loss', 'mse', 'vb', 'grad_norm', 'lr'), values))
+                metrics = dict(zip(('loss', 'diffusion_loss', 'mse', 'vb', 'image_l1', 'image_lpips', 'grad_norm', 'lr'), values))
                 metrics.update(samples=samples, samples_per_second=speed)
                 for key, value in metrics.items():
                     writer.add_scalar(key, value, step)

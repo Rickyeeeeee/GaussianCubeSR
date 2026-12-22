@@ -3,9 +3,11 @@ import unittest
 from pathlib import Path
 
 import torch
+from PIL import Image
 
 from common import create_diffusion, load_config
 from dataset import VolumeDataset
+from image_loss import load_image, read_colmap_views
 from model.unet import UNetModel
 from model.dpmsolver import DPM_Solver, NoiseScheduleVP, model_wrapper
 from render import decode_volume, export_ply, orbit_camera
@@ -30,6 +32,39 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(x.dtype, torch.float32)
             torch.testing.assert_close(x[0], torch.full_like(x[0], 2))
             torch.testing.assert_close(x[1:], torch.ones_like(x[1:]))
+            indexed = VolumeDataset(root, 4, clip_input=False, return_index=True)
+            torch.testing.assert_close(indexed[0][0], x)
+            self.assertEqual(indexed[0][1], 0)
+
+    def test_image_camera_and_alpha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sparse = root / 'sparse' / '0'
+            sparse.mkdir(parents=True)
+            (root / 'images').mkdir()
+            (sparse / 'cameras.txt').write_text('1 SIMPLE_PINHOLE 2 2 10 1 1\n')
+            (sparse / 'images.txt').write_text('# cameras\n0 0 0 0 1 0 0 3 1 000.png\n\n1 1 0 0 0 1 2 3 1 001.png\n\n')
+            path = root / 'images' / '000.png'
+            Image.new('RGBA', (2, 2), (255, 0, 0, 128)).save(path)
+            views = read_colmap_views(root)
+            self.assertEqual(len(views), 2)
+            name, view, K, width, height = views[0]
+            self.assertEqual(name, path)
+            torch.testing.assert_close(view, torch.diag(torch.tensor([-1., -1., 1., 1.])) + torch.tensor([
+                [0., 0., 0., 0.], [0., 0., 0., 0.], [0., 0., 0., 3.], [0., 0., 0., 0.]]))
+            torch.testing.assert_close(K, torch.tensor([[10., 0., 1.], [0., 10., 1.], [0., 0., 1.]]))
+            image = load_image(name, width, height)
+            torch.testing.assert_close(image[:, 0, 0], torch.tensor([1., 127/255, 127/255]))
+
+    def test_decode_gradients(self):
+        volume = torch.randn(4, 4, 4, 14)
+        volume[..., 6:10] = 0.5
+        volume[0, 0, 0, 10:] = 0
+        volume.requires_grad_()
+        decoded = decode_volume(volume, 0.5)
+        sum(value.sum() for value in decoded).backward()
+        self.assertTrue(torch.isfinite(volume.grad).all())
+        self.assertTrue((volume.grad.abs().sum(dim=(0, 1, 2)) > 0).all())
 
     def test_model_loss_and_solver(self):
         config = load_config('configs/shapenet_uncond.yaml')

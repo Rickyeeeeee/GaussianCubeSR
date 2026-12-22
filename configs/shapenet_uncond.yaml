@@ -44,6 +44,13 @@ training:
   grad_clip: 1.0
   precision: fp16
   seed: 42
-  max_steps: 500000
+  max_steps: 100000
   log_interval: 100
   save_interval: 5000
+image_loss:
+  enabled: true
+  start_step: 50000
+  scenes_per_microbatch: 8
+  image_root: /project/ricky/shapenet-sr-data/shapenet/128/colmap
+  l1_weight: 10.0
+  lpips_weight: 10.0

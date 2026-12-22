@@ -3,4 +3,6 @@ numpy
 PyYAML
 tensorboard
 tqdm
-# For optional inference rendering and video export, install gsplat, imageio, and imageio-ffmpeg.
+Pillow
+torchmetrics[image]
+# Install gsplat for image loss and rendering, and imageio/imageio-ffmpeg for image and video export.

@@ -27,10 +27,11 @@ def normalize(volume, mean, std, clip_input):
 
 
 class VolumeDataset(Dataset):
-    def __init__(self, root, grid_size, clip_input=True, split='train'):
+    def __init__(self, root, grid_size, clip_input=True, split='train', return_index=False):
         self.root = Path(root)
         self.shape = (grid_size, grid_size, grid_size, 14)
         self.clip_input = clip_input
+        self.return_index = return_index
         self.ids = [line.strip() for line in (self.root / f'{split}.txt').read_text().splitlines() if line.strip()]
         if not self.ids or len(set(self.ids)) != len(self.ids):
             raise ValueError(f'{split} split must have unique, nonempty scene IDs')
@@ -53,4 +54,4 @@ class VolumeDataset(Dataset):
         volume = normalize(volume, self.mean_float, self.safe_std, self.clip_input)
         if not torch.isfinite(volume).all():
             raise ValueError(f'Nonfinite normalized volume: {path}')
-        return volume
+        return (volume, index) if self.return_index else volume

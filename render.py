@@ -16,9 +16,19 @@ def decode_volume(volume, bound):
     sh = values[:, None, 3:6].contiguous()
     opacity = values[:, 6].clamp(0, 1)
     scales = values[:, 7:10].clamp(0, 1)
-    quats = F.normalize(values[:, 10:14], dim=-1)
-    quats[values[:, 10:14].norm(dim=1) < 1e-12] = quats.new_tensor([1, 0, 0, 0])
+    rotation = values[:, 10:14]
+    rotation = torch.where(rotation.norm(dim=1, keepdim=True) < 1e-12, rotation.new_tensor([1, 0, 0, 0]), rotation)
+    quats = F.normalize(rotation, dim=-1)
     return means.contiguous(), quats.contiguous(), scales.contiguous(), opacity.contiguous(), sh
+
+
+def render_camera(volume, bound, view, K, width, height):
+    from gsplat.rendering import rasterization
+
+    means, quats, scales, opacity, sh = decode_volume(volume, bound)
+    rgb, _, _ = rasterization(means, quats, scales, opacity, sh, view[None], K[None], width, height,
+                              sh_degree=0, backgrounds=means.new_ones((1, 3)), packed=False)
+    return rgb[0, ..., :3].permute(2, 0, 1)
 
 
 def export_ply(volume, bound, path):
