@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 import yaml
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import BatchSampler, DataLoader, DistributedSampler
+from torch.utils.data import BatchSampler, DataLoader, DistributedSampler, Subset
 
 from common import barrier, create_diffusion, load_config, save_checkpoint, setup_distributed
 from dataset import VolumeDataset, cache_volumes
@@ -29,6 +29,8 @@ def parse_args():
     parser.add_argument('--bound', type=float)
     for name in ('batch-size', 'grad-accumulation', 'num-workers', 'max-steps', 'log-interval', 'save-interval', 'seed'):
         parser.add_argument('--' + name, type=int)
+    parser.add_argument('--train-samples', type=int, help='First N training scenes (-1 for all, default: -1)')
+    parser.add_argument('--test-interval', type=int, help='Test every N optimizer steps (0 disables testing, default: 1000)')
     parser.add_argument('--precision', choices=('fp32', 'fp16', 'bf16'))
     parser.add_argument('--cache-mode', choices=('vram', 'ram', 'none'), help='Cache normalized training volumes (default: vram)')
     image_loss = parser.add_mutually_exclusive_group()
@@ -49,9 +51,16 @@ def train(args):
     config = load_config(args.config)
     settings = config['training']
     settings.setdefault('cache_mode', 'vram')
+    settings.setdefault('train_samples', -1)
+    settings.setdefault('test_interval', 1000)
     for key in settings:
         if getattr(args, key, None) is not None:
             settings[key] = getattr(args, key)
+    checkpoint = None
+    if args.resume:
+        checkpoint = torch.load(args.resume, map_location='cpu', weights_only=True)
+        if getattr(args, 'train_samples', None) is None:
+            settings['train_samples'] = checkpoint['config']['training'].get('train_samples', -1)
     if args.data_root is not None:
         config['data']['root'] = str(args.data_root.resolve())
     if args.bound is not None:
@@ -82,6 +91,16 @@ def train(args):
             raise ValueError(f'{key} must be positive')
     if settings['num_workers'] < 0 or settings['warmup_steps'] < 0:
         raise ValueError('num_workers and warmup_steps must be nonnegative')
+    if settings['train_samples'] != -1 and settings['train_samples'] < 1:
+        raise ValueError('train_samples must be positive or -1 for all')
+    if settings['test_interval'] < 0:
+        raise ValueError('test_interval must be nonnegative')
+    if settings['test_interval']:
+        if args.device != 'cuda':
+            raise ValueError('Test rendering requires CUDA; use --test-interval 0 for CPU training')
+        if not Path(image_settings['image_root']).is_dir():
+            raise FileNotFoundError(image_settings['image_root'])
+        from evaluation import evaluate
     if settings['cache_mode'] not in ('vram', 'ram', 'none'):
         raise ValueError('cache_mode must be vram, ram, or none')
     if args.device == 'cpu' and settings['cache_mode'] == 'vram':
@@ -99,11 +118,27 @@ def train(args):
     seed = settings['seed']
     torch.manual_seed(seed)
     dataset = VolumeDataset(config['data']['root'], config['model']['image_size'], config['data']['clip_input'],
-                            return_index=image_settings['enabled'])
+                            return_index=image_settings['enabled'], max_samples=settings['train_samples'])
     split_hash = hashlib.sha256('\n'.join(dataset.ids).encode()).hexdigest()
-    sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True, seed=seed, drop_last=True)
+    test_loader = None
+    if settings['test_interval']:
+        test_dataset = VolumeDataset(config['data']['root'], config['model']['image_size'], config['data']['clip_input'],
+                                     split='test', return_index=True)
+        train_ids = {line.strip() for line in (dataset.root / 'train.txt').read_text().splitlines()}
+        if train_ids.intersection(test_dataset.ids):
+            raise ValueError('Training and testing scenes overlap')
+        test_loader = DataLoader(Subset(test_dataset, range(rank, len(test_dataset), world_size)),
+                                 batch_size=settings['batch_size'], num_workers=settings['num_workers'],
+                                 pin_memory=device.type == 'cuda', generator=torch.Generator().manual_seed(42))
+
+    # Repeat small training splits to fill at least one complete global batch.
+    train_indices = range(len(dataset))
+    global_batch_size = settings['batch_size'] * world_size
+    if len(dataset) < global_batch_size:
+        train_indices = list(train_indices) * math.ceil(global_batch_size / len(dataset))
+    sampler = DistributedSampler(train_indices, num_replicas=world_size, rank=rank, shuffle=True, seed=seed, drop_last=True)
     if settings['cache_mode'] == 'none':
-        loader = DataLoader(dataset, batch_size=settings['batch_size'], sampler=sampler, num_workers=settings['num_workers'],
+        loader = DataLoader(Subset(dataset, train_indices), batch_size=settings['batch_size'], sampler=sampler, num_workers=settings['num_workers'],
                             pin_memory=device.type == 'cuda', drop_last=True, persistent_workers=settings['num_workers'] > 0,
                             generator=torch.Generator().manual_seed(seed + rank))
     else:
@@ -120,13 +155,13 @@ def train(args):
     scaler = torch.cuda.amp.GradScaler(enabled=precision == 'fp16')
     step, epoch, batch_index, samples = 0, 0, 0, 0
     if args.resume:
-        checkpoint = torch.load(args.resume, map_location='cpu', weights_only=True)
         previous = checkpoint['config']
         for key in ('model', 'diffusion', 'data'):
             if previous[key] != config[key]:
                 raise ValueError(f'Resume {key} configuration does not match')
+        previous['training'].setdefault('train_samples', -1)
         for key in settings:
-            if key not in ('max_steps', 'log_interval', 'save_interval', 'num_workers', 'cache_mode') and settings[key] != previous['training'][key]:
+            if key not in ('max_steps', 'log_interval', 'save_interval', 'test_interval', 'num_workers', 'cache_mode') and settings[key] != previous['training'][key]:
                 raise ValueError(f'Resume training setting differs: {key}')
         if checkpoint['world_size'] != world_size or checkpoint['split_hash'] != split_hash:
             raise ValueError('Resume requires the same world size and training split')
@@ -174,6 +209,9 @@ def train(args):
         output.mkdir(parents=True, exist_ok=True)
         (output / 'config.yaml').write_text(yaml.safe_dump(config, sort_keys=False))
         (output / 'train.txt').write_text('\n'.join(dataset.ids) + '\n')
+        if test_loader is not None:
+            (output / 'test.txt').write_text('\n'.join(test_dataset.ids) + '\n')
+            print(f'Testing {len(test_dataset)} scenes every {settings["test_interval"]} steps', flush=True)
         torch.save(dataset.mean, output / 'mean_volume_act.pt')
         torch.save(dataset.std, output / 'std_volume_act.pt')
         writer = SummaryWriter(str(output / 'tensorboard'), purge_step=step + 1 if args.resume else None)
@@ -196,7 +234,7 @@ def train(args):
         batch = next(iterator)
         batch_index += 1
         if cache is not None:
-            indices = torch.tensor(batch, dtype=torch.long)
+            indices = torch.tensor([train_indices[index] for index in batch], dtype=torch.long)
             batch = cache.index_select(0, indices.to(cache.device))
         elif image_settings['enabled']:
             batch, indices = batch
@@ -298,6 +336,15 @@ def train(args):
             log_totals.zero_()
             log_steps = 0
             log_time, log_samples = time.monotonic(), samples
+        if test_loader is not None and (step % settings['test_interval'] == 0 or step == settings['max_steps']):
+            optimizer.zero_grad(set_to_none=True)
+            with torch.random.fork_rng(devices=[device.index]):
+                metrics = evaluate(ema, diffusion, test_loader, test_dataset, config, device,
+                                   output / f'test_{step:06d}', lpips if render_loss_active else None)
+            if rank == 0:
+                for key, value in metrics.items():
+                    writer.add_scalar(f'test/{key}', value, step)
+                print(f'Test step {step}: ' + ' '.join(f'{key}={value:.5g}' for key, value in metrics.items()), flush=True)
         if step % settings['save_interval'] == 0:
             save()
             last_save = step

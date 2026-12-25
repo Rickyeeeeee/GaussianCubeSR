@@ -34,6 +34,8 @@ data:
   bound: 0.5
   clip_input: true
 training:
+  train_samples: -1
+  test_interval: 1000
   batch_size: 256
   grad_accumulation: 1
   num_workers: 4

@@ -27,7 +27,7 @@ def normalize(volume, mean, std, clip_input):
 
 
 class VolumeDataset(Dataset):
-    def __init__(self, root, grid_size, clip_input=True, split='train', return_index=False):
+    def __init__(self, root, grid_size, clip_input=True, split='train', return_index=False, max_samples=-1):
         self.root = Path(root)
         self.shape = (grid_size, grid_size, grid_size, 14)
         self.clip_input = clip_input
@@ -35,6 +35,10 @@ class VolumeDataset(Dataset):
         self.ids = [line.strip() for line in (self.root / f'{split}.txt').read_text().splitlines() if line.strip()]
         if not self.ids or len(set(self.ids)) != len(self.ids):
             raise ValueError(f'{split} split must have unique, nonempty scene IDs')
+        if max_samples != -1:
+            if not 1 <= max_samples <= len(self.ids):
+                raise ValueError(f'Expected between 1 and {len(self.ids)} samples from {split}, or -1 for all')
+            self.ids = self.ids[:max_samples]
         self.paths = [self.root / 'volume_act' / (scene + '.pt') for scene in self.ids]
         for path in self.paths:
             if not path.is_file():

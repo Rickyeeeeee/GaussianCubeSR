@@ -1,12 +1,14 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from PIL import Image
 
 from common import create_diffusion, load_config
 from dataset import VolumeDataset, cache_volumes
+from evaluation import evaluate
 from image_loss import load_image, read_colmap_views
 from model.unet import UNetModel
 from model.dpmsolver import DPM_Solver, NoiseScheduleVP, model_wrapper
@@ -48,6 +50,13 @@ class PipelineTests(unittest.TestCase):
             for scene in 'abcde':
                 torch.save(torch.randn(4, 4, 4, 14), root / 'volume_act' / f'{scene}.pt')
             dataset = VolumeDataset(root, 4, return_index=True)
+            limited = VolumeDataset(root, 4, return_index=True, max_samples=1)
+            self.assertEqual(limited.ids, ['a'])
+            torch.testing.assert_close(limited[0][0], dataset[0][0])
+            torch.testing.assert_close(limited.mean, dataset.mean)
+            torch.testing.assert_close(limited.std, dataset.std)
+            with self.assertRaises(ValueError):
+                VolumeDataset(root, 4, max_samples=6)
             cache = cache_volumes(dataset, torch.device('cpu'), batch_size=2, num_workers=0)
             for rank in range(2):
                 sampler = DistributedSampler(dataset, num_replicas=2, rank=rank, seed=42, drop_last=True)
@@ -57,6 +66,63 @@ class PipelineTests(unittest.TestCase):
                     for (volume, indices), cached_indices in zip(loader, BatchSampler(sampler, 2, drop_last=True)):
                         torch.testing.assert_close(indices, torch.tensor(cached_indices))
                         torch.testing.assert_close(volume, cache[indices], rtol=0, atol=0)
+
+    def test_denoising_evaluation(self):
+        from torch.utils.data import DataLoader, Subset
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'volume_act' / 'chair').mkdir(parents=True)
+            scenes = ['chair/a', 'chair/b', 'chair/c']
+            (root / 'test.txt').write_text('\n'.join(scenes) + '\n')
+            torch.save(torch.zeros(4, 4, 4, 14), root / 'mean_volume_act.pt')
+            torch.save(torch.ones(4, 4, 4, 14), root / 'std_volume_act.pt')
+            for i, scene in enumerate(scenes, 1):
+                torch.save(torch.full((4, 4, 4, 14), float(i)), root / 'volume_act' / (scene + '.pt'))
+                image_dir = root / scene
+                (image_dir / 'sparse/0').mkdir(parents=True)
+                (image_dir / 'images').mkdir()
+                (image_dir / 'sparse/0/cameras.txt').write_text('1 SIMPLE_PINHOLE 2 2 10 1 1\n')
+                (image_dir / 'sparse/0/images.txt').write_text('1 1 0 0 0 0 0 3 1 000.png\n\n2 1 0 0 0 1 0 3 1 001.png\n\n')
+                Image.new('RGB', (2, 2), (255, 255, 255)).save(image_dir / 'images/000.png')
+                Image.new('RGB', (2, 2), (255, 255, 255)).save(image_dir / 'images/001.png')
+            dataset = VolumeDataset(root, 4, split='test', return_index=True)
+            config = load_config('configs/shapenet_uncond.yaml')
+            config['training']['precision'] = 'fp32'
+            config['image_loss']['image_root'] = str(root)
+            diffusion = create_diffusion(config['diffusion'])
+
+            def model(x, t):
+                return torch.zeros_like(x).repeat(1, 2, 1, 1, 1)
+
+            def render(volume, bound, view, K, width, height):
+                return volume[..., 0].mean().expand(3, height, width)
+
+            class LPIPS:
+                def __call__(self, prediction, target):
+                    return prediction.new_tensor(0.25)
+
+                def reset(self):
+                    pass
+
+            with patch('evaluation.render_camera', side_effect=render):
+                metrics = evaluate(model, diffusion, DataLoader(dataset, batch_size=2), dataset, config,
+                                   torch.device('cpu'), root / 'first', None)
+                with_images = evaluate(model, diffusion, DataLoader(Subset(dataset, [2, 0, 1]), batch_size=1), dataset, config,
+                                       torch.device('cpu'), root / 'second', LPIPS())
+            self.assertAlmostEqual(metrics['mse'], 14 / 3, places=5)
+            self.assertNotIn('image_l1', metrics)
+            self.assertAlmostEqual(with_images['diffusion_loss'], metrics['diffusion_loss'], places=5)
+            self.assertAlmostEqual(with_images['image_l1'], 1.0)
+            self.assertAlmostEqual(with_images['image_lpips'], 0.25)
+            self.assertAlmostEqual(with_images['loss'], with_images['diffusion_loss'] + 12.5)
+            for scene in scenes:
+                path = Path('render_images') / scene
+                for name in ('noisy.png', 'prediction.png', 'ground_truth.png', 'metadata.json'):
+                    self.assertEqual((root / 'first' / path / name).read_bytes(),
+                                     (root / 'second' / path / name).read_bytes())
+                torch.testing.assert_close(torch.load(root / 'first' / 'volume_act' / (scene + '.pt'), weights_only=True),
+                                           torch.zeros(4, 4, 4, 14))
 
     def test_image_camera_and_alpha(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -15,7 +15,7 @@ The existing environment has PyTorch 2.1.2, NumPy, PyYAML, TensorBoard, gsplat, 
 
 ## Data
 
-The default data root is `/project/ricky/shapenet-gaussiancube/shapenet/128`. The dataset reads `train.txt` and loads each corresponding `volume_act/<category>/<scene>.pt`. Volumes and statistics must have shape `(16, 16, 16, 14)`. The training dataset contains 6,035 chairs; validation and test lists are empty and are not used for this baseline.
+The default data root is `/project/ricky/shapenet-gaussiancube/shapenet/128`. Training and testing read `train.txt` and `test.txt` and load each corresponding `volume_act/<category>/<scene>.pt`. Volumes and statistics must have shape `(16, 16, 16, 14)`. Testing requires a nonempty, disjoint test split and its corresponding COLMAP images.
 
 The channels are XYZ offsets (3), degree-zero SH (3), opacity (1), scales (3), and rotation (4). The loader normalizes each position and channel using `mean_volume_act.pt` and `std_volume_act.pt`, uses a denominator of 1 for zero standard deviations, then optionally clips each normalized channel to its 99.5th absolute percentile (enabled by default, following GaussianCubeExp). Exact original statistics are saved with the model. Use the same bound as preprocessing.
 
@@ -36,6 +36,22 @@ CUDA_VISIBLE_DEVICES=0 NPROC_PER_NODE=1 ./train.sh \
 ```
 
 Training uses torchrun, DDP, `DistributedSampler`, AdamW, FP16 autocast with FP32 parameters, gradient clipping, linear warmup, and EMA. `--precision fp32` and `--precision bf16` are available. The training step counts successful optimizer updates. Each rank receives equal complete batches; incomplete global batches are dropped per epoch. The training config exposes the learning rate, warmup, clipping, EMA and other settings.
+
+### Training-size experiments and testing
+
+Select the first N entries of `train.txt` with `--train-samples N`. The default `-1` uses the complete training split. Small subsets are repeated to fill a global batch, with independent diffusion noise for each occurrence. All experiments use the dataset's existing normalization statistics. Use a different output directory for each run. Resume restores the checkpoint's subset size automatically.
+
+```bash
+./train.sh --train-samples 1 --output-dir output/train_1
+./train.sh --train-samples 10 --output-dir output/train_10
+./train.sh --train-samples 100 --output-dir output/train_100
+./train.sh --train-samples 1000 --output-dir output/train_1000
+./train.sh --train-samples -1 --output-dir output/train_all
+```
+
+Every 1,000 optimizer steps and at the final step, the EMA model denoises every test scene in one forward pass using a fixed per-scene noise level, noise realization and COLMAP camera. TensorBoard logs `test/loss`, `test/diffusion_loss`, `test/mse` and `test/vb`. Once training image supervision starts, the test objective also includes RGB L1 and VGG LPIPS, reported as `test/image_l1` and `test/image_lpips`.
+
+Each `test_<step>/` directory contains the predicted activated cubes under `volume_act/` and noisy, denoised and ground-truth RGB images with timestep and camera metadata under `render_images/`. Use `--test-interval` to change the frequency, or `--test-interval 0` to disable evaluation and rendering. The selected training and test lists are saved in the run directory.
 
 ### Volume caching
 
@@ -92,4 +108,4 @@ Use the bound recorded in the inference output's `config.yaml` if it differs fro
 OMP_NUM_THREADS=1 python -m unittest discover -s tests -v
 ```
 
-The tests cover normalization with zero standard deviations, model forward and diffusion gradients, solver sampling, 16³/32³ grid decoding and its gradients, PLY format, COLMAP camera geometry and alpha compositing. Small CPU smoke runs can use `--device cpu --precision fp32 --no-image-loss` with a reduced model config. Inference supports `--device cpu` when rendering is disabled.
+The tests cover normalization with zero standard deviations, model forward and diffusion gradients, solver sampling, 16³/32³ grid decoding and its gradients, PLY format, COLMAP camera geometry, alpha compositing, training subsets and deterministic test evaluation. Small CPU smoke runs can use `--device cpu --precision fp32 --no-image-loss --test-interval 0` with a reduced model config. Inference supports `--device cpu` when rendering is disabled.
