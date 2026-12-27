@@ -102,6 +102,23 @@ root=/home/ricky/repo/GaussianCubeSR/output/shapenet_chair/samples
 
 Use the bound recorded in the inference output's `config.yaml` if it differs from 0.5.
 
+## Evaluate unconditional generation
+
+Run `./evaluation.sh` to evaluate the five checkpoints listed in the script. Comment out individual commands to evaluate a subset. Outputs go to `output/generalization_eval/` by default. Set `EVAL_OUTPUT_ROOT` to choose a different location.
+
+Run FID and KID from a checkpoint with a fresh output directory. Pass the same full training split for every training-size run.
+
+```bash
+prefix=/project2/ricky/outputs/gaussiancube/shapenet_128_generalization
+CUDA_VISIBLE_DEVICES=1,2 torchrun --master-addr=127.0.0.1 --master-port=29645 --nproc-per-node=2 evaluation.py \
+  --checkpoint "${prefix}_all/checkpoint_200000.pt" \
+  --train-list "${prefix}_all/train.txt" --output-dir output/fid_all_200000
+```
+
+The evaluator samples 10,000 EMA cubes with 300 DPM-Solver++ steps and renders five views per cube using the dataset COLMAP cameras. It scores the same generated renders against 50,000 images drawn across the full training split and all views of the held-out scenes. Both references use white backgrounds. The checkpoint's image root and sibling `test.txt` are used by default. Override them with `--image-root` and `--test-list`.
+
+The output includes the volumes, PNGs, `manifest.json` with reference images and camera assignments, and `metrics.json` with separate training and test FID and KID. The first metric run may download the Inception weights. To score a completed render directory again, run `python evaluation.py --score-only --output-dir output/fid_all_200000`. For a pilot, reduce the budget with `--num-samples 16 --views-per-sample 2 --sampling-steps 8 --train-images 32` and pass a small held-out list via `--test-list`.
+
 ## Tests
 
 ```bash

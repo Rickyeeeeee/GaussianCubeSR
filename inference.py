@@ -33,8 +33,8 @@ def parse_args():
 
 
 @torch.no_grad()
-def generate(args):
-    device, rank, world_size = setup_distributed(args.device)
+def generate(args, distributed=None):
+    device, rank, world_size = setup_distributed(args.device) if distributed is None else distributed
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
     config = checkpoint['config']
     model = UNetModel(**config['model']).to(device).eval()

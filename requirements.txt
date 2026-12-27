@@ -5,4 +5,5 @@ tensorboard
 tqdm
 Pillow
 torchmetrics[image]
+torch-fidelity
 # Install gsplat for image loss and rendering, and imageio/imageio-ffmpeg for image and video export.
