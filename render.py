@@ -23,12 +23,16 @@ def decode_volume(volume, bound):
 
 
 def render_camera(volume, bound, view, K, width, height):
+    return render_cameras(volume, bound, view[None], K[None], width, height)[0]
+
+
+def render_cameras(volume, bound, views, intrinsics, width, height):
     from gsplat.rendering import rasterization
 
     means, quats, scales, opacity, sh = decode_volume(volume, bound)
-    rgb, _, _ = rasterization(means, quats, scales, opacity, sh, view[None], K[None], width, height,
-                              sh_degree=0, backgrounds=means.new_ones((1, 3)), packed=False)
-    return rgb[0, ..., :3].permute(2, 0, 1)
+    rgb, _, _ = rasterization(means, quats, scales, opacity, sh, views, intrinsics, width, height,
+                              sh_degree=0, backgrounds=means.new_ones((len(views), 3)), packed=False)
+    return rgb[..., :3].permute(0, 3, 1, 2)
 
 
 def export_ply(volume, bound, path):

@@ -119,6 +119,18 @@ The evaluator samples 10,000 EMA cubes with 300 DPM-Solver++ steps and renders f
 
 The output includes the volumes, PNGs, `manifest.json` with reference images and camera assignments, and `metrics.json` with separate training and test FID and KID. The first metric run may download the Inception weights. To score a completed render directory again, run `python evaluation.py --score-only --output-dir output/fid_all_200000`. For a pilot, reduce the budget with `--num-samples 16 --views-per-sample 2 --sampling-steps 8 --train-images 32` and pass a small held-out list via `--test-list`.
 
+## Generalization figures
+
+`plot_generalization.py` reads the TensorBoard events, checkpoint sample renders, and held-out denoising renders from the five generalization runs. It writes loss curves, contact sheets, MP4s, GIFs, and scalar CSVs under `output/generalization_figures`. Install FFmpeg with H.264 support for the animations.
+
+```bash
+python plot_generalization.py
+CUDA_VISIBLE_DEVICES=2 python sweep_denoising.py
+python plot_generalization.py --psnr-csv output/generalization_figures/psnr_samples.csv
+```
+
+The sweep uses the five final EMA checkpoints and compares the 128×128 renders of the noisy and predicted cubes against the original RGB at the same COLMAP camera. Use `--runs all --scene-limit 1 --test-limit 1 --timesteps 3 --verify-saved --output /tmp/psnr_smoke.csv` for a check against saved denoising images.
+
 ## Tests
 
 ```bash

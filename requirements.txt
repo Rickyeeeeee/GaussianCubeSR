@@ -2,6 +2,7 @@
 numpy
 PyYAML
 tensorboard
+matplotlib
 tqdm
 Pillow
 torchmetrics[image]
